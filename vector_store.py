@@ -1,8 +1,11 @@
+from locale import normalize
+
 import faiss
 import numpy as np
 import ollama
 import pickle
 import os
+import re
 
 DB_PATH = "vector.index"
 META_PATH = "metadata.pkl"
@@ -17,11 +20,14 @@ def embed(text):
 
 
 def build_vector_db(texts):
-    vectors = [embed(t) for t in texts]
-    dim = len(vectors[0])
+    if not texts:
+        raise ValueError("texts cannot be empty")
+
+    vectors = np.array([embed(t) for t in texts], dtype="float32")
+    dim = vectors.shape[1]
 
     index = faiss.IndexFlatL2(dim)
-    index.add(np.array(vectors))
+    index.add(vectors)
 
     faiss.write_index(index, DB_PATH)
 
@@ -29,6 +35,7 @@ def build_vector_db(texts):
         pickle.dump(texts, f)
 
     print("Vector DB built")
+
 
 
 def load_vector_db():
@@ -42,8 +49,89 @@ def load_vector_db():
 
     return index, texts
 
+IDENTIFIER_PATTERN=(
+    re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE),
+    re.compile(r"\bCWE-\d+\b", re.IGNORECASE),
+    re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
+)
+
+def extract_exact_terms(query):
+    terms=[]
+    query=query or ""
+
+    for pattern in IDENTIFIER_PATTERN:
+        terms.extend(match.group(0) for match in pattern.finditer(query))
+
+    for match in re.findall(r"[`\"']([^`\"']{2,})[`\"']",query):
+        terms.append(match)
+
+    normalized=re.sub(r"\s+", " ",query.strip())
+    if normalized:
+        terms.append(normalized)
+
+    unique=[]
+    seen=set()
+    for term in terms:
+        key=term.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(term)
+    return unique
+
+def exact_match_results(query,texts):
+    if not texts:
+        return []
+
+    terms=extract_exact_terms(query)
+    matches=[]
+    seen_texts=set()
+
+    for term in terms:
+        term_lower=term.lower()
+        for text in texts:
+            if not isinstance(text,str):
+                continue
+            if term_lower in text.lower() and text not in seen_texts:
+                seen_texts.add(text)
+                matches.append(text)
+
+    return matches 
 
 def retrieve(query, index, texts, k=2):
-    q_vec = embed(query).reshape(1, -1)
-    distances, indices = index.search(q_vec, k)
-    return [texts[i] for i in indices[0]]
+    if not texts:
+        return[]
+
+    k=max(0,int(k))
+    if k==0:
+        return []
+
+    exact =exact_match_results(query,texts)
+    limit=min(k,len(exact))
+    results=exact[:limit]
+    seen=set(results)
+
+    if len(results)>=k:
+        return results    
+
+    if index is None:
+        return (results+[text for text in texts if text not in seen])[:k]
+
+    try:
+        q_vec=embed(query.reshape(1,-1))
+        candidate_count = min(len(texts),max(k,k+len(exact)))
+        distance,indices=index.search(q_vec,candidate_count)
+    except Exception:
+        return results
+
+    for position in indices[0]:
+        if position <0 or position >=len(texts):
+            continue
+        text =texts[position]
+        if text not in seen:
+            seen.add(text)
+            results.append(text)
+            if len(results)>=k:
+                break
+
+    return results
+
